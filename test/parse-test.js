@@ -2,6 +2,7 @@ import vows from "vows";
 import assert from "assert";
 import _parse from "../src/parse.js";
 import Parser from "../src/parsers/ltx.js";
+import TreeParser from "../src/Parser.js";
 
 /* globals Buffer */
 
@@ -198,9 +199,115 @@ vows
           { end: "root" },
         ]);
       },
+      "chunked input is independent of split points": () => {
+        const documents = [
+          "<root>hello<!-- comment -->world</root>",
+          "<root>a<!--c-->b<!--d-->e</root>",
+          "<root>a<?pi data?>b</root>",
+          "<?xml version='1.0'?><root>x</root>",
+          "<root><!-- <foo></foo><bar></bar> --><x/>tail</root>",
+          "<root>pre<![CDATA[cd]]>post</root>",
+          "<root>a<b/>c<d/>e</root>",
+          "<r xmlns:x='urn:x'><x:a p='1'/>t<!--c-->u</r>",
+        ];
+
+        for (const document of documents) {
+          const expected = saxEvents([document]);
+
+          // Every possible single split point, including terminator marker
+          // sequences split across the two writes.
+          for (let i = 0; i <= document.length; i++) {
+            assert.deepStrictEqual(
+              saxEvents([document.slice(0, i), document.slice(i)]),
+              expected,
+              `split at ${i} of ${JSON.stringify(document)}`,
+            );
+          }
+
+          // One character per chunk.
+          assert.deepStrictEqual(
+            saxEvents([...document]),
+            expected,
+            `per-character chunks of ${JSON.stringify(document)}`,
+          );
+        }
+      },
+      "content after a comment or instruction is delivered": () => {
+        const parser = new Parser();
+        const events = [];
+        parser.on("startElement", (name) => events.push(["start", name]));
+        parser.on("endElement", (name) => events.push(["end", name]));
+        parser.on("text", (s) => events.push(["text", s]));
+
+        parser.write("<r>a<!-- c -->b<?p?>c<![CDATA[d]]>e</r>");
+
+        assert.deepStrictEqual(events, [
+          ["start", "r"],
+          ["text", "a"],
+          ["text", "b"],
+          ["text", "c"],
+          ["text", "d"],
+          ["text", "e"],
+          ["end", "r"],
+        ]);
+      },
+      "mixed text survives chunked comments and instructions": () => {
+        const document =
+          "<message type='chat'><body>hello<!-- note --> world" +
+          "<?pi?>!</body></message>";
+
+        const whole = treeFor([document]);
+        assert.strictEqual(whole.getChildText("body"), "hello world!", "whole");
+
+        for (let i = 0; i <= document.length; i++) {
+          assert.strictEqual(
+            treeFor([document.slice(0, i), document.slice(i)]).toString(),
+            whole.toString(),
+            `split at ${i}`,
+          );
+        }
+      },
     },
   })
   .run();
+
+function treeFor(chunks) {
+  const parser = new TreeParser();
+  let tree = null;
+  let error = null;
+  parser.on("tree", (t) => {
+    tree = t;
+  });
+  parser.on("error", (e) => {
+    error = e;
+  });
+  for (const chunk of chunks) {
+    parser.write(chunk);
+  }
+  parser.end();
+  if (error) {
+    throw error;
+  }
+  return tree;
+}
+
+function saxEvents(chunks) {
+  const parser = new Parser();
+  const events = [];
+  parser.on("startElement", (name, attrs) => {
+    events.push(["start", name, attrs]);
+  });
+  parser.on("endElement", (name, selfClosing) => {
+    events.push(["end", name, selfClosing]);
+  });
+  parser.on("text", (s) => {
+    events.push(["text", s]);
+  });
+  for (const chunk of chunks) {
+    parser.write(chunk);
+  }
+  return events;
+}
 
 function testStanza(data, stanza) {
   assert.strictEqual(data.start, stanza.name);

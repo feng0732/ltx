@@ -27,11 +27,17 @@ class SaxLtx extends EventEmitter {
     let attrQuoteChar;
     let recordStart = 0;
     let attrName;
+    // Last two characters seen while inside ignored content (comments or
+    // processing instructions). At most two characters are needed to
+    // recognize a terminator split across write() calls, so this state never
+    // grows with the length of the ignored content.
+    let ignoreTailFirst = 0;
+    let ignoreTailSecond = 0;
 
     this._handleTagOpening = function _handleTagOpening(
       endTag,
       tagName,
-      attrs
+      attrs,
     ) {
       if (!endTag) {
         this.emit("startElement", tagName, attrs);
@@ -89,10 +95,18 @@ class SaxLtx extends EventEmitter {
           }
           case STATE_IGNORE_COMMENT: {
             // if we're looping through a comment, fast-forward using
-            // indexOf to the first end-comment character
-            const endcomment = data.indexOf("-->", pos);
-            if (endcomment !== -1) {
-              pos = endcomment + 2; // target the '>' character
+            // indexOf to the first end-comment sequence. Search starts two
+            // characters back because the previous iteration may have been
+            // the first character of a terminator. Positions 0 and 1 are
+            // always scanned one by one since a terminator may have started
+            // in the previous chunk (see the bounded tail state below).
+            if (pos >= 2) {
+              const end = data.indexOf("-->", pos - 2);
+              if (end !== -1) {
+                pos = end + 2; // target the '>' character
+              } else {
+                pos = data.length;
+              }
             }
 
             break;
@@ -130,7 +144,10 @@ class SaxLtx extends EventEmitter {
                 if (cData) {
                   this.emit("text", cData);
                 }
+                pos += 2; // target the '>' character
                 state = STATE_TEXT;
+                // Anything following the terminator is text again.
+                recordStart = pos + 1;
               } else if (data.length < pos + 2) {
                 parseRemainder = true;
                 pos = data.length;
@@ -167,21 +184,30 @@ class SaxLtx extends EventEmitter {
             break;
           case STATE_IGNORE_COMMENT:
             if (c === 62 /* > */) {
-              const prevFirst = data.charCodeAt(pos - 1);
-              const prevSecond = data.charCodeAt(pos - 2);
-              if (
-                (prevFirst === 45 /* - */ && prevSecond === 45) /* - */ ||
-                (prevFirst === 93 /* ] */ && prevSecond === 93) /* ] */
-              ) {
+              const prevFirst =
+                pos > 0 ? data.charCodeAt(pos - 1) : ignoreTailFirst;
+              let prevSecond;
+              if (pos > 1) {
+                prevSecond = data.charCodeAt(pos - 2);
+              } else if (pos > 0) {
+                prevSecond = ignoreTailFirst;
+              } else {
+                prevSecond = ignoreTailSecond;
+              }
+              if (prevFirst === 45 /* - */ && prevSecond === 45 /* - */) {
                 state = STATE_TEXT;
+                // Anything after the comment is text again.
+                recordStart = pos + 1;
               }
             }
             break;
           case STATE_IGNORE_INSTRUCTION:
             if (c === 62 /* > */) {
-              const prev = data.charCodeAt(pos - 1);
+              const prev = pos > 0 ? data.charCodeAt(pos - 1) : ignoreTailFirst;
               if (prev === 63 /* ? */) {
                 state = STATE_TEXT;
+                // Anything after the instruction is text again.
+                recordStart = pos + 1;
               }
             }
             break;
@@ -235,6 +261,25 @@ class SaxLtx extends EventEmitter {
       if (typeof recordStart === "number" && recordStart <= data.length) {
         remainder = data.slice(recordStart);
         recordStart = 0;
+      }
+
+      // While ignoring a comment or processing instruction, remember the last
+      // two characters so a terminator split across write() calls is still
+      // recognized. Only two characters of state are ever kept, regardless of
+      // how long the ignored content is.
+      if (
+        state === STATE_IGNORE_COMMENT ||
+        state === STATE_IGNORE_INSTRUCTION
+      ) {
+        const len = data.length;
+        if (len > 0) {
+          ignoreTailSecond =
+            len > 1 ? data.charCodeAt(len - 2) : ignoreTailFirst;
+          ignoreTailFirst = data.charCodeAt(len - 1);
+        }
+      } else {
+        ignoreTailFirst = 0;
+        ignoreTailSecond = 0;
       }
     };
   }
